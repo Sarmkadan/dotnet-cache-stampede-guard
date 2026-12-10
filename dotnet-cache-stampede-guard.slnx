@@ -1,0 +1,10 @@
+<Solution>
+  <Folder Name="/src/" />
+  <Folder Name="/src/dotnet-cache-stampede-guard/">
+    <Project Path="src/dotnet-cache-stampede-guard/CacheStampedeGuard.csproj" />
+  </Folder>
+  <Folder Name="/tests/" />
+  <Folder Name="/tests/dotnet-cache-stampede-guard.Tests/">
+    <Project Path="tests/dotnet-cache-stampede-guard.Tests/CacheStampedeGuard.Tests.csproj" />
+  </Folder>
+</Solution>
