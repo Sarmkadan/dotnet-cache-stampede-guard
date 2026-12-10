@@ -1,0 +1,261 @@
+using System.Collections.Concurrent;
+using System.Runtime.CompilerServices;
+
+namespace CacheStampedeGuard;
+
+/// <summary>
+/// Coordinates cache reads and origin calls: per-key single-flight, soft/hard TTL,
+/// probabilistic early refresh, stale-while-revalidate, serve-stale-on-error, jitter and negative caching.
+/// </summary>
+public sealed class StampedeGuard : IDisposable
+{
+    private static readonly Lazy<StampedeGuard> SharedInstance = new(() => new StampedeGuard());
+
+    private readonly ConditionalWeakTable<object, string> _scopeIds = new();
+    private readonly ConcurrentDictionary<int, Task> _background = new();
+    private readonly StampedeGuardOptions _options;
+    private readonly TimeProvider _time;
+    private readonly Func<double> _random;
+    private readonly EnvelopeSerializer _serializer;
+    private readonly bool _ownsMetrics;
+    private int _scopeCounter;
+    private int _backgroundCounter;
+
+    /// <summary>Creates a guard.</summary>
+    /// <param name="options">Global options; defaults when null.</param>
+    /// <param name="timeProvider">Clock; system clock when null.</param>
+    /// <param name="metrics">Metrics sink; a private meter when null.</param>
+    public StampedeGuard(StampedeGuardOptions? options = null, TimeProvider? timeProvider = null, StampedeGuardMetrics? metrics = null)
+    {
+        _options = options ?? new StampedeGuardOptions();
+        _options.DefaultPolicy.Validate();
+        _time = timeProvider ?? TimeProvider.System;
+        _random = _options.RandomSource ?? Random.Shared.NextDouble;
+        _serializer = new EnvelopeSerializer(_options.JsonSerializerOptions);
+        _ownsMetrics = metrics is null;
+        Metrics = metrics ?? new StampedeGuardMetrics();
+        Gate = new CoalescingGate();
+    }
+
+    /// <summary>Gets a process-wide guard used by the extension methods when no guard is passed.</summary>
+    public static StampedeGuard Shared => SharedInstance.Value;
+
+    /// <summary>Gets the single-flight gate.</summary>
+    public CoalescingGate Gate { get; }
+
+    /// <summary>Gets the metrics sink.</summary>
+    public StampedeGuardMetrics Metrics { get; }
+
+    /// <summary>Gets the number of background refreshes currently running.</summary>
+    public int PendingBackgroundRefreshes => _background.Count;
+
+    /// <summary>Returns the value for <paramref name="key"/>, computing it with <paramref name="factory"/> when needed.</summary>
+    public async ValueTask<T?> GetOrComputeAsync<T>(
+        IEnvelopeStore store,
+        string key,
+        Func<CancellationToken, ValueTask<T>> factory,
+        StampedeGuardPolicy? policy = null,
+        CancellationToken cancellationToken = default)
+    {
+        var entry = await GetOrComputeEntryAsync(store, key, factory, policy, cancellationToken).ConfigureAwait(false);
+        return entry.Value;
+    }
+
+    /// <summary>Like <see cref="GetOrComputeAsync{T}"/>, but also reports freshness and source.</summary>
+    public ValueTask<StaleEntry<T>> GetOrComputeEntryAsync<T>(
+        IEnvelopeStore store,
+        string key,
+        Func<CancellationToken, ValueTask<T>> factory,
+        StampedeGuardPolicy? policy = null,
+        CancellationToken cancellationToken = default)
+        => GetOrComputeEntryAsync(store, store, key, factory, policy, cancellationToken);
+
+    internal async ValueTask<StaleEntry<T>> GetOrComputeEntryAsync<T>(
+        object scope,
+        IEnvelopeStore store,
+        string key,
+        Func<CancellationToken, ValueTask<T>> factory,
+        StampedeGuardPolicy? policy,
+        CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(store);
+        ArgumentException.ThrowIfNullOrEmpty(key);
+        ArgumentNullException.ThrowIfNull(factory);
+        policy ??= _options.DefaultPolicy;
+        policy.Validate();
+
+        var storeKey = _options.KeyPrefix + key;
+        var gateKey = ScopeId(scope) + "|" + storeKey;
+        var envelope = _serializer.Deserialize<T>(await store.GetAsync(storeKey, cancellationToken).ConfigureAwait(false));
+        var now = _time.GetUtcNow();
+
+        if (envelope is not null && envelope.IsUsable(now))
+        {
+            var age = now - envelope.ComputedAt;
+            if (envelope.IsNegative)
+            {
+                Metrics.NegativeHit();
+                return new StaleEntry<T>(default, EntrySource.Negative, age);
+            }
+
+            if (envelope.IsFresh(now))
+            {
+                if (policy.EarlyRefresh is { } xfetch && xfetch.ShouldRefreshEarly(envelope, now, 1.0 - _random()))
+                {
+                    if (!Gate.IsInFlight(gateKey))
+                    {
+                        Metrics.EarlyRefresh();
+                        StartBackgroundRefresh(store, storeKey, gateKey, factory, policy);
+                    }
+                }
+
+                return new StaleEntry<T>(envelope.Value, EntrySource.Cache, age);
+            }
+
+            if (policy.StaleWhileRevalidate)
+            {
+                Metrics.StaleServe("revalidate");
+                StartBackgroundRefresh(store, storeKey, gateKey, factory, policy);
+                return new StaleEntry<T>(envelope.Value, EntrySource.StaleWhileRevalidate, age);
+            }
+
+            try
+            {
+                return await ComputeAsync(store, storeKey, gateKey, factory, policy, cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (policy.ServeStaleOnError && ex is not OperationCanceledException)
+            {
+                Metrics.StaleServe("error");
+                return new StaleEntry<T>(envelope.Value, EntrySource.StaleOnError, _time.GetUtcNow() - envelope.ComputedAt, ex);
+            }
+        }
+
+        return await ComputeAsync(store, storeKey, gateKey, factory, policy, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>Waits until all background refreshes started so far have finished.</summary>
+    public async Task WhenBackgroundIdleAsync()
+    {
+        while (!_background.IsEmpty)
+        {
+            await Task.WhenAll(_background.Values).ConfigureAwait(false);
+        }
+    }
+
+    /// <inheritdoc />
+    public void Dispose()
+    {
+        if (_ownsMetrics)
+        {
+            Metrics.Dispose();
+        }
+    }
+
+    private async ValueTask<StaleEntry<T>> ComputeAsync<T>(
+        IEnvelopeStore store,
+        string storeKey,
+        string gateKey,
+        Func<CancellationToken, ValueTask<T>> factory,
+        StampedeGuardPolicy policy,
+        CancellationToken cancellationToken)
+    {
+        var (envelope, coalesced) = await Gate.RunAsync(
+            gateKey,
+            () => RunOriginAsync(store, storeKey, factory, policy, cancellationToken),
+            cancellationToken).ConfigureAwait(false);
+
+        if (coalesced)
+        {
+            Metrics.CoalescedWait();
+        }
+
+        if (envelope.IsNegative)
+        {
+            return new StaleEntry<T>(default, coalesced ? EntrySource.Coalesced : EntrySource.Origin, TimeSpan.Zero);
+        }
+
+        var age = _time.GetUtcNow() - envelope.ComputedAt;
+        return new StaleEntry<T>(envelope.Value, coalesced ? EntrySource.Coalesced : EntrySource.Origin, age < TimeSpan.Zero ? TimeSpan.Zero : age);
+    }
+
+    private async Task<CacheEnvelope<T>> RunOriginAsync<T>(
+        IEnvelopeStore store,
+        string storeKey,
+        Func<CancellationToken, ValueTask<T>> factory,
+        StampedeGuardPolicy policy,
+        CancellationToken cancellationToken)
+    {
+        Metrics.OriginCall();
+        var started = _time.GetTimestamp();
+        var value = await factory(cancellationToken).ConfigureAwait(false);
+        var duration = _time.GetElapsedTime(started);
+        var now = _time.GetUtcNow();
+
+        CacheEnvelope<T> envelope;
+        if (value is null)
+        {
+            envelope = new CacheEnvelope<T>(default, now, duration, policy.NegativeTtl ?? TimeSpan.Zero, policy.NegativeTtl ?? TimeSpan.Zero, IsNegative: true);
+            if (policy.NegativeTtl is { } negativeTtl)
+            {
+                var jittered = Jitter(negativeTtl, policy.JitterRatio);
+                envelope = envelope with { SoftTtl = jittered, HardTtl = jittered };
+                await store.SetAsync(storeKey, _serializer.Serialize(envelope), jittered, cancellationToken).ConfigureAwait(false);
+            }
+
+            return envelope;
+        }
+
+        var factor = 1.0 + (policy.JitterRatio * _random());
+        var soft = Scale(policy.SoftTtl, factor);
+        var hard = Scale(policy.HardTtl, factor);
+        envelope = new CacheEnvelope<T>(value, now, duration, soft, hard);
+        await store.SetAsync(storeKey, _serializer.Serialize(envelope), hard, cancellationToken).ConfigureAwait(false);
+        return envelope;
+    }
+
+    private void StartBackgroundRefresh<T>(
+        IEnvelopeStore store,
+        string storeKey,
+        string gateKey,
+        Func<CancellationToken, ValueTask<T>> factory,
+        StampedeGuardPolicy policy)
+    {
+        if (Gate.IsInFlight(gateKey))
+        {
+            return;
+        }
+
+        var id = Interlocked.Increment(ref _backgroundCounter);
+        var task = RefreshAsync();
+        if (!task.IsCompleted)
+        {
+            _background[id] = task;
+            _ = task.ContinueWith(_ => _background.TryRemove(id, out Task? _), CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+        }
+
+        async Task RefreshAsync()
+        {
+            try
+            {
+                await Gate.RunAsync(gateKey, () => RunOriginAsync(store, storeKey, factory, policy, CancellationToken.None)).ConfigureAwait(false);
+            }
+#pragma warning disable CA1031 // A failed background refresh must never surface to the caller that triggered it.
+            catch (Exception)
+#pragma warning restore CA1031
+            {
+                Metrics.RefreshFailure();
+            }
+        }
+    }
+
+    private TimeSpan Jitter(TimeSpan ttl, double ratio) => Scale(ttl, 1.0 + (ratio * _random()));
+
+    private static TimeSpan Scale(TimeSpan ttl, double factor)
+    {
+        var ticks = ttl.Ticks * factor;
+        return ticks >= TimeSpan.MaxValue.Ticks ? TimeSpan.MaxValue : TimeSpan.FromTicks((long)ticks);
+    }
+
+    private string ScopeId(object scope)
+        => _scopeIds.GetValue(scope, _ => Interlocked.Increment(ref _scopeCounter).ToString(System.Globalization.CultureInfo.InvariantCulture));
+}
