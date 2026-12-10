@@ -161,7 +161,7 @@ public sealed class StampedeGuard : IDisposable
     {
         var (envelope, coalesced) = await Gate.RunAsync(
             gateKey,
-            () => RunOriginAsync(store, storeKey, factory, policy, cancellationToken),
+            originToken => RunOriginAsync(store, storeKey, factory, policy, originToken),
             cancellationToken).ConfigureAwait(false);
 
         if (coalesced)

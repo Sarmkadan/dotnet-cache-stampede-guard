@@ -140,6 +140,74 @@ public class StampedeGuardTests
     }
 
     [Fact]
+    public async Task LeaderCancels_FollowerStillGetsValue()
+    {
+        using var f = new GuardFixture();
+        var release = new TaskCompletionSource<string?>();
+        var calls = 0;
+        CancellationToken originToken = default;
+        ValueTask<string?> Slow(CancellationToken token)
+        {
+            Interlocked.Increment(ref calls);
+            originToken = token;
+            return new ValueTask<string?>(release.Task);
+        }
+
+        using var leaderCts = new CancellationTokenSource();
+        var leader = f.Guard.GetOrComputeEntryAsync(f.Store, "k", Slow, null, leaderCts.Token).AsTask();
+        var follower = f.Guard.GetOrComputeEntryAsync(f.Store, "k", Slow).AsTask();
+        await leaderCts.CancelAsync();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => leader);
+        Assert.False(originToken.IsCancellationRequested);
+
+        release.SetResult("v");
+        var entry = await follower;
+
+        Assert.Equal("v", entry.Value);
+        Assert.Equal(EntrySource.Coalesced, entry.Source);
+        Assert.Equal(1, calls);
+        Assert.Equal("v", await f.Guard.GetOrComputeAsync(f.Store, "k", f.Counting("other")));
+    }
+
+    [Fact]
+    public async Task AllCallersCancel_CancelsOriginToken_AndWritesNothing()
+    {
+        using var f = new GuardFixture();
+        var originFinished = new TaskCompletionSource();
+        CancellationToken originToken = default;
+        async ValueTask<string?> Slow(CancellationToken token)
+        {
+            originToken = token;
+            try
+            {
+                await Task.Delay(Timeout.Infinite, token);
+                return "v";
+            }
+            finally
+            {
+                originFinished.TrySetResult();
+            }
+        }
+
+        using var first = new CancellationTokenSource();
+        using var second = new CancellationTokenSource();
+        var a = f.Guard.GetOrComputeEntryAsync(f.Store, "k", Slow, null, first.Token).AsTask();
+        var b = f.Guard.GetOrComputeEntryAsync(f.Store, "k", Slow, null, second.Token).AsTask();
+
+        await first.CancelAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => a);
+        Assert.False(originToken.IsCancellationRequested);
+
+        await second.CancelAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => b);
+        Assert.True(originToken.IsCancellationRequested);
+
+        await originFinished.Task;
+        Assert.Equal(0, f.Store.Count);
+    }
+
+    [Fact]
     public async Task EarlyRefresh_TriggersBeforeSoftExpiry_ForExpensiveCompute()
     {
         using var f = new GuardFixture();
