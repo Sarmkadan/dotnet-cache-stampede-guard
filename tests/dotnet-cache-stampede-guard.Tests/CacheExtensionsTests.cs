@@ -1,0 +1,75 @@
+using Microsoft.Extensions.Caching.Distributed;
+using Microsoft.Extensions.Caching.Memory;
+using Microsoft.Extensions.Options;
+
+namespace CacheStampedeGuard.Tests;
+
+public class CacheExtensionsTests
+{
+    private static MemoryDistributedCache NewDistributed() => new(Options.Create(new MemoryDistributedCacheOptions()));
+
+    [Fact]
+    public async Task DistributedCache_StoresEnvelope_AndServesFromCache()
+    {
+        var cache = NewDistributed();
+        using var guard = new StampedeGuard();
+        var calls = 0;
+        ValueTask<int> Factory(CancellationToken _) => ValueTask.FromResult(++calls * 10);
+
+        var a = await cache.GetOrComputeAsync("price", Factory, guard: guard);
+        var b = await cache.GetOrComputeAsync("price", Factory, guard: guard);
+
+        Assert.Equal(10, a);
+        Assert.Equal(10, b);
+        Assert.Equal(1, calls);
+        Assert.NotNull(await cache.GetAsync("price"));
+    }
+
+    [Fact]
+    public async Task DistributedCache_SeparateCacheInstances_DoNotShareInFlightWork()
+    {
+        var cacheA = NewDistributed();
+        var cacheB = NewDistributed();
+        using var guard = new StampedeGuard();
+        var release = new TaskCompletionSource<string>();
+        var calls = 0;
+        ValueTask<string> Slow(CancellationToken _)
+        {
+            calls++;
+            return new ValueTask<string>(release.Task);
+        }
+
+        var a = cacheA.GetOrComputeEntryAsync("k", Slow, guard: guard).AsTask();
+        var b = cacheB.GetOrComputeEntryAsync("k", Slow, guard: guard).AsTask();
+        release.SetResult("x");
+        await Task.WhenAll(a, b);
+
+        Assert.Equal(2, calls);
+        Assert.Equal(EntrySource.Origin, (await b).Source);
+    }
+
+    [Fact]
+    public async Task HybridCache_ProbeDoesNotPopulate_AndSetWritesEnvelope()
+    {
+        var cache = new FakeHybridCache();
+        using var guard = new StampedeGuard();
+        var calls = 0;
+
+        var first = await cache.GetOrComputeAsync("menu", _ => ValueTask.FromResult($"menu-{++calls}"), guard: guard);
+        var second = await cache.GetOrComputeEntryAsync("menu", _ => ValueTask.FromResult($"menu-{++calls}"), guard: guard);
+
+        Assert.Equal("menu-1", first);
+        Assert.Equal("menu-1", second.Value);
+        Assert.Equal(EntrySource.Cache, second.Source);
+        Assert.Equal(1, cache.Writes);
+    }
+
+    [Fact]
+    public async Task HybridCache_MissingKey_IsNotCreatedByProbe()
+    {
+        var cache = new FakeHybridCache();
+        var store = new HybridCacheEnvelopeStore(cache);
+        Assert.Null(await store.GetAsync("nope", CancellationToken.None));
+        Assert.False(cache.Contains("nope"));
+    }
+}

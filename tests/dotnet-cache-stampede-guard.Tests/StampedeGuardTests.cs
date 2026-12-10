@@ -1,0 +1,246 @@
+namespace CacheStampedeGuard.Tests;
+
+public class StampedeGuardTests
+{
+    private static StampedeGuardPolicy Policy(Func<StampedeGuardPolicy, StampedeGuardPolicy>? tweak = null)
+    {
+        var policy = new StampedeGuardPolicy
+        {
+            SoftTtl = TimeSpan.FromMinutes(1),
+            HardTtl = TimeSpan.FromMinutes(5),
+            EarlyRefresh = null,
+            JitterRatio = 0,
+        };
+        return tweak is null ? policy : tweak(policy);
+    }
+
+    [Fact]
+    public async Task Miss_CallsOrigin_ThenHitsCache()
+    {
+        using var f = new GuardFixture();
+        var first = await f.Guard.GetOrComputeEntryAsync(f.Store, "k", f.Counting("v1"));
+        f.Time.Advance(TimeSpan.FromSeconds(30));
+        var second = await f.Guard.GetOrComputeEntryAsync(f.Store, "k", f.Counting("v2"));
+
+        Assert.Equal(EntrySource.Origin, first.Source);
+        Assert.Equal(EntrySource.Cache, second.Source);
+        Assert.Equal("v1", second.Value);
+        Assert.Equal(TimeSpan.FromSeconds(30), second.Age);
+        Assert.Equal(1, f.Calls);
+    }
+
+    [Fact]
+    public async Task SoftExpired_ServesStale_AndRefreshesInBackground()
+    {
+        using var f = new GuardFixture();
+        await f.Guard.GetOrComputeAsync(f.Store, "k", f.Counting("v1"));
+        f.Time.Advance(TimeSpan.FromMinutes(2));
+
+        var stale = await f.Guard.GetOrComputeEntryAsync(f.Store, "k", f.Counting("v2"));
+        await f.Guard.WhenBackgroundIdleAsync();
+        var fresh = await f.Guard.GetOrComputeEntryAsync(f.Store, "k", f.Counting("v3"));
+
+        Assert.Equal(EntrySource.StaleWhileRevalidate, stale.Source);
+        Assert.True(stale.IsStale);
+        Assert.Equal("v1", stale.Value);
+        Assert.Equal(EntrySource.Cache, fresh.Source);
+        Assert.Equal("v2", fresh.Value);
+        Assert.Equal(1, f.Guard.Metrics.StaleServeCount);
+    }
+
+    [Fact]
+    public async Task SoftExpired_WithoutSwr_RecomputesSynchronously()
+    {
+        using var f = new GuardFixture();
+        var policy = Policy(p => p with { StaleWhileRevalidate = false });
+        await f.Guard.GetOrComputeAsync(f.Store, "k", f.Counting("v1"), policy);
+        f.Time.Advance(TimeSpan.FromMinutes(2));
+
+        var entry = await f.Guard.GetOrComputeEntryAsync(f.Store, "k", f.Counting("v2"), policy);
+
+        Assert.Equal(EntrySource.Origin, entry.Source);
+        Assert.Equal("v2", entry.Value);
+    }
+
+    [Fact]
+    public async Task OriginFailure_ServesStale_WhenAllowed()
+    {
+        using var f = new GuardFixture();
+        var policy = Policy(p => p with { StaleWhileRevalidate = false });
+        await f.Guard.GetOrComputeAsync(f.Store, "k", f.Counting("v1"), policy);
+        f.Time.Advance(TimeSpan.FromMinutes(2));
+
+        var entry = await f.Guard.GetOrComputeEntryAsync<string?>(
+            f.Store, "k", _ => throw new TimeoutException("db down"), policy);
+
+        Assert.Equal(EntrySource.StaleOnError, entry.Source);
+        Assert.Equal("v1", entry.Value);
+        Assert.IsType<TimeoutException>(entry.Error);
+    }
+
+    [Fact]
+    public async Task OriginFailure_Throws_WhenServeStaleDisabled()
+    {
+        using var f = new GuardFixture();
+        var policy = Policy(p => p with { StaleWhileRevalidate = false, ServeStaleOnError = false });
+        await f.Guard.GetOrComputeAsync(f.Store, "k", f.Counting("v1"), policy);
+        f.Time.Advance(TimeSpan.FromMinutes(2));
+
+        await Assert.ThrowsAsync<TimeoutException>(async () =>
+            await f.Guard.GetOrComputeAsync<string?>(f.Store, "k", _ => throw new TimeoutException(), policy));
+    }
+
+    [Fact]
+    public async Task HardExpired_NeverServesStale()
+    {
+        using var f = new GuardFixture();
+        await f.Guard.GetOrComputeAsync(f.Store, "k", f.Counting("v1"));
+        f.Time.Advance(TimeSpan.FromMinutes(6));
+
+        await Assert.ThrowsAsync<TimeoutException>(async () =>
+            await f.Guard.GetOrComputeAsync<string?>(f.Store, "k", _ => throw new TimeoutException()));
+    }
+
+    [Fact]
+    public async Task BackgroundRefreshFailure_IsSwallowed_AndCounted()
+    {
+        using var f = new GuardFixture();
+        await f.Guard.GetOrComputeAsync(f.Store, "k", f.Counting("v1"));
+        f.Time.Advance(TimeSpan.FromMinutes(2));
+
+        var entry = await f.Guard.GetOrComputeEntryAsync<string?>(f.Store, "k", _ => throw new InvalidOperationException());
+        await f.Guard.WhenBackgroundIdleAsync();
+
+        Assert.Equal("v1", entry.Value);
+        Assert.Equal(1, f.Guard.Metrics.RefreshFailureCount);
+    }
+
+    [Fact]
+    public async Task ConcurrentMisses_AreCoalescedIntoOneOriginCall()
+    {
+        using var f = new GuardFixture();
+        var release = new TaskCompletionSource<string?>();
+        var calls = 0;
+        ValueTask<string?> Slow(CancellationToken _)
+        {
+            Interlocked.Increment(ref calls);
+            return new ValueTask<string?>(release.Task);
+        }
+
+        var tasks = Enumerable.Range(0, 20)
+            .Select(_ => f.Guard.GetOrComputeEntryAsync(f.Store, "hot", Slow).AsTask())
+            .ToArray();
+        release.SetResult("v");
+        var entries = await Task.WhenAll(tasks);
+
+        Assert.Equal(1, calls);
+        Assert.Equal(19, entries.Count(e => e.Source == EntrySource.Coalesced));
+        Assert.Equal(19, f.Guard.Metrics.CoalescedWaitCount);
+        Assert.All(entries, e => Assert.Equal("v", e.Value));
+    }
+
+    [Fact]
+    public async Task EarlyRefresh_TriggersBeforeSoftExpiry_ForExpensiveCompute()
+    {
+        using var f = new GuardFixture();
+        var policy = Policy(p => p with { EarlyRefresh = XFetchPolicy.Default });
+        await f.Guard.GetOrComputeAsync<string?>(f.Store, "k", _ =>
+        {
+            f.Time.Advance(TimeSpan.FromSeconds(10));
+            return ValueTask.FromResult<string?>("v1");
+        }, policy);
+
+        f.Time.Advance(TimeSpan.FromSeconds(55));
+        f.Random.Value = 0.5;
+        var entry = await f.Guard.GetOrComputeEntryAsync(f.Store, "k", f.Counting("v2"), policy);
+
+        Assert.Equal(EntrySource.Cache, entry.Source);
+        Assert.Equal("v1", entry.Value);
+        Assert.Equal(1, f.Calls);
+        Assert.Equal(1, f.Guard.Metrics.EarlyRefreshCount);
+        Assert.Equal("v2", await f.Guard.GetOrComputeAsync(f.Store, "k", f.Counting("v3"), policy));
+    }
+
+    [Fact]
+    public async Task EarlyRefresh_DoesNotTrigger_ForCheapCompute()
+    {
+        using var f = new GuardFixture();
+        var policy = Policy(p => p with { EarlyRefresh = XFetchPolicy.Default });
+        await f.Guard.GetOrComputeAsync(f.Store, "k", f.Counting("v1"), policy);
+        f.Time.Advance(TimeSpan.FromSeconds(59));
+
+        await f.Guard.GetOrComputeAsync(f.Store, "k", f.Counting("v2"), policy);
+
+        Assert.Equal(1, f.Calls);
+        Assert.Equal(0, f.Guard.Metrics.EarlyRefreshCount);
+    }
+
+    [Fact]
+    public async Task NullResult_IsNegativelyCached_WithSeparateTtl()
+    {
+        using var f = new GuardFixture();
+        var policy = Policy(p => p with { NegativeTtl = TimeSpan.FromSeconds(10) });
+        var first = await f.Guard.GetOrComputeEntryAsync(f.Store, "missing", f.Counting(null!), policy);
+        f.Time.Advance(TimeSpan.FromSeconds(5));
+        var second = await f.Guard.GetOrComputeEntryAsync(f.Store, "missing", f.Counting("found"), policy);
+        f.Time.Advance(TimeSpan.FromSeconds(6));
+        var third = await f.Guard.GetOrComputeEntryAsync(f.Store, "missing", f.Counting("found"), policy);
+
+        Assert.Equal(EntrySource.Origin, first.Source);
+        Assert.Null(first.Value);
+        Assert.True(second.IsNegative);
+        Assert.Null(second.Value);
+        Assert.Equal("found", third.Value);
+        Assert.Equal(2, f.Calls);
+        Assert.Equal(1, f.Guard.Metrics.NegativeHitCount);
+    }
+
+    [Fact]
+    public async Task NullResult_IsNotCached_WithoutNegativeTtl()
+    {
+        using var f = new GuardFixture();
+        await f.Guard.GetOrComputeAsync(f.Store, "missing", f.Counting(null!));
+        await f.Guard.GetOrComputeAsync(f.Store, "missing", f.Counting(null!));
+        Assert.Equal(2, f.Calls);
+        Assert.Equal(0, f.Store.Count);
+    }
+
+    [Fact]
+    public async Task Jitter_ExtendsTtlProportionally()
+    {
+        using var f = new GuardFixture();
+        f.Random.Value = 0.5;
+        var policy = Policy(p => p with { JitterRatio = 0.2 });
+        await f.Guard.GetOrComputeAsync(f.Store, "k", f.Counting("v1"), policy);
+
+        f.Time.Advance(TimeSpan.FromSeconds(65));
+        Assert.Equal(EntrySource.Cache, (await f.Guard.GetOrComputeEntryAsync(f.Store, "k", f.Counting("v2"), policy)).Source);
+        f.Time.Advance(TimeSpan.FromSeconds(1));
+        Assert.Equal(EntrySource.StaleWhileRevalidate, (await f.Guard.GetOrComputeEntryAsync(f.Store, "k", f.Counting("v2"), policy)).Source);
+    }
+
+    [Fact]
+    public async Task CorruptPayload_IsTreatedAsMiss()
+    {
+        using var f = new GuardFixture();
+        await f.Store.SetAsync("k", [1, 2, 3], TimeSpan.FromMinutes(1), CancellationToken.None);
+        Assert.Equal("v", await f.Guard.GetOrComputeAsync(f.Store, "k", f.Counting("v")));
+    }
+
+    [Fact]
+    public async Task KeyPrefix_IsAppliedToStoreKeys()
+    {
+        var store = new InMemoryEnvelopeStore();
+        using var guard = new StampedeGuard(new StampedeGuardOptions { KeyPrefix = "app:" });
+        await guard.GetOrComputeAsync(store, "k", _ => ValueTask.FromResult(1));
+        Assert.NotNull(await store.GetAsync("app:k", CancellationToken.None));
+        Assert.Null(await store.GetAsync("k", CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task EmptyKey_Throws()
+    {
+        using var f = new GuardFixture();
+        await Assert.ThrowsAsync<ArgumentException>(async () => await f.Guard.GetOrComputeAsync(f.Store, "", f.Counting("v")));
+    }
+}
