@@ -95,7 +95,7 @@ public sealed class StampedeGuard : IDisposable
             if (envelope.IsNegative)
             {
                 Metrics.NegativeHit();
-                return new StaleEntry<T>(default, EntrySource.Negative, age);
+                return new StaleEntry<T>(default, EntrySource.Negative, age, IsNegative: true);
             }
 
             if (envelope.IsFresh(now))
@@ -169,13 +169,15 @@ public sealed class StampedeGuard : IDisposable
             Metrics.CoalescedWait();
         }
 
+        var source = coalesced ? EntrySource.Coalesced : EntrySource.Origin;
+        var age = _time.GetUtcNow() - envelope.ComputedAt;
+        age = age < TimeSpan.Zero ? TimeSpan.Zero : age;
         if (envelope.IsNegative)
         {
-            return new StaleEntry<T>(default, coalesced ? EntrySource.Coalesced : EntrySource.Origin, TimeSpan.Zero);
+            return new StaleEntry<T>(default, source, age, IsNegative: true);
         }
 
-        var age = _time.GetUtcNow() - envelope.ComputedAt;
-        return new StaleEntry<T>(envelope.Value, coalesced ? EntrySource.Coalesced : EntrySource.Origin, age < TimeSpan.Zero ? TimeSpan.Zero : age);
+        return new StaleEntry<T>(envelope.Value, source, age);
     }
 
     private async Task<CacheEnvelope<T>> RunOriginAsync<T>(
@@ -192,7 +194,7 @@ public sealed class StampedeGuard : IDisposable
         var now = _time.GetUtcNow();
 
         CacheEnvelope<T> envelope;
-        if (value is null)
+        if (IsNegativeResult(value, policy))
         {
             envelope = new CacheEnvelope<T>(default, now, duration, policy.NegativeTtl ?? TimeSpan.Zero, policy.NegativeTtl ?? TimeSpan.Zero, IsNegative: true);
             if (policy.NegativeTtl is { } negativeTtl)
@@ -247,6 +249,9 @@ public sealed class StampedeGuard : IDisposable
             }
         }
     }
+
+    private static bool IsNegativeResult<T>(T? value, StampedeGuardPolicy policy)
+        => value is null || policy.IsNegative?.Invoke(value) == true;
 
     private TimeSpan Jitter(TimeSpan ttl, double ratio) => Scale(ttl, 1.0 + (ratio * _random()));
 

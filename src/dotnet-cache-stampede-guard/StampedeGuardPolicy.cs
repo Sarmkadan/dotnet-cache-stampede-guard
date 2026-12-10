@@ -30,6 +30,13 @@ public sealed record StampedeGuardPolicy
     /// <summary>Gets the TTL for negative results, or <c>null</c> to not cache them at all.</summary>
     public TimeSpan? NegativeTtl { get; init; }
 
+    /// <summary>
+    /// Gets a predicate that classifies a non-null origin result as a negative (absent) value, e.g. an empty list or a sentinel.
+    /// Receives the boxed result. Left <c>null</c>, only <c>null</c> results are negative.
+    /// Applied only when the origin runs; cached entries keep the classification they were written with.
+    /// </summary>
+    public Func<object?, bool>? IsNegative { get; init; }
+
     /// <summary>A shared instance with default settings.</summary>
     public static StampedeGuardPolicy Default { get; } = new();
 

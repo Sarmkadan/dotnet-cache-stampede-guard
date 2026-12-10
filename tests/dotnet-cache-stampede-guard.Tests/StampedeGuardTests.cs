@@ -255,6 +255,7 @@ public class StampedeGuardTests
         var third = await f.Guard.GetOrComputeEntryAsync(f.Store, "missing", f.Counting("found"), policy);
 
         Assert.Equal(EntrySource.Origin, first.Source);
+        Assert.True(first.IsNegative);
         Assert.Null(first.Value);
         Assert.True(second.IsNegative);
         Assert.Null(second.Value);
@@ -271,6 +272,76 @@ public class StampedeGuardTests
         await f.Guard.GetOrComputeAsync(f.Store, "missing", f.Counting(null!));
         Assert.Equal(2, f.Calls);
         Assert.Equal(0, f.Store.Count);
+    }
+
+    [Fact]
+    public async Task EmptyList_IsNegative_WhenPredicateMatches()
+    {
+        using var f = new GuardFixture();
+        var policy = Policy(p => p with
+        {
+            NegativeTtl = TimeSpan.FromSeconds(10),
+            IsNegative = o => o is List<int> { Count: 0 },
+        });
+        var calls = 0;
+        ValueTask<List<int>> Empty(CancellationToken _)
+        {
+            calls++;
+            return ValueTask.FromResult(new List<int>());
+        }
+
+        var first = await f.Guard.GetOrComputeEntryAsync(f.Store, "items", Empty, policy);
+        var second = await f.Guard.GetOrComputeEntryAsync(f.Store, "items", Empty, policy);
+        var nonEmpty = await f.Guard.GetOrComputeEntryAsync(f.Store, "other", _ => ValueTask.FromResult(new List<int> { 1 }), policy);
+
+        Assert.Equal(EntrySource.Origin, first.Source);
+        Assert.True(first.IsNegative);
+        Assert.Null(first.Value);
+        Assert.Equal(EntrySource.Negative, second.Source);
+        Assert.True(second.IsNegative);
+        Assert.Equal(1, calls);
+        Assert.False(nonEmpty.IsNegative);
+        Assert.Equal(new List<int> { 1 }, nonEmpty.Value);
+    }
+
+    [Fact]
+    public async Task ValueTypeSentinel_IsNegative_AndCached()
+    {
+        using var f = new GuardFixture();
+        var policy = Policy(p => p with
+        {
+            NegativeTtl = TimeSpan.FromSeconds(10),
+            IsNegative = o => o is -1,
+        });
+        var calls = 0;
+        ValueTask<int> Sentinel(CancellationToken _)
+        {
+            calls++;
+            return ValueTask.FromResult(-1);
+        }
+
+        var first = await f.Guard.GetOrComputeEntryAsync(f.Store, "sentinel", Sentinel, policy);
+        var second = await f.Guard.GetOrComputeEntryAsync(f.Store, "sentinel", _ => ValueTask.FromResult(7), policy);
+
+        Assert.Equal(EntrySource.Origin, first.Source);
+        Assert.True(first.IsNegative);
+        Assert.Equal(EntrySource.Negative, second.Source);
+        Assert.True(second.IsNegative);
+        Assert.Equal(1, calls);
+    }
+
+    [Fact]
+    public async Task SentinelValue_IsNotCached_WithoutNegativeTtl()
+    {
+        using var f = new GuardFixture();
+        var policy = Policy(p => p with { IsNegative = o => o is -1 });
+
+        var first = await f.Guard.GetOrComputeEntryAsync(f.Store, "sentinel", _ => ValueTask.FromResult(-1), policy);
+        var second = await f.Guard.GetOrComputeEntryAsync(f.Store, "sentinel", _ => ValueTask.FromResult(7), policy);
+
+        Assert.True(first.IsNegative);
+        Assert.False(second.IsNegative);
+        Assert.Equal(7, second.Value);
     }
 
     [Fact]

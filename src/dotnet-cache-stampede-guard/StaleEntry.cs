@@ -32,11 +32,13 @@ public enum EntrySource
 /// <param name="Source">Where the value came from.</param>
 /// <param name="Age">Time elapsed since the value was computed.</param>
 /// <param name="Error">The origin failure when <see cref="Source"/> is <see cref="EntrySource.StaleOnError"/>.</param>
-public sealed record StaleEntry<T>(T? Value, EntrySource Source, TimeSpan Age, Exception? Error = null)
+/// <param name="IsNegative">
+/// Whether the result is an absence of value: the origin returned <c>null</c> or matched
+/// <see cref="StampedeGuardPolicy.IsNegative"/>, or a cached negative was read. Independent of <see cref="Source"/>,
+/// so a negative produced by this caller's origin call has <c>Source</c> <see cref="EntrySource.Origin"/> and <c>IsNegative</c> <c>true</c>.
+/// </param>
+public sealed record StaleEntry<T>(T? Value, EntrySource Source, TimeSpan Age, Exception? Error = null, bool IsNegative = false)
 {
     /// <summary>Gets a value indicating whether the value is past its soft TTL.</summary>
     public bool IsStale => Source is EntrySource.StaleWhileRevalidate or EntrySource.StaleOnError;
-
-    /// <summary>Gets a value indicating whether this is a cached absence of value.</summary>
-    public bool IsNegative => Source == EntrySource.Negative;
 }
