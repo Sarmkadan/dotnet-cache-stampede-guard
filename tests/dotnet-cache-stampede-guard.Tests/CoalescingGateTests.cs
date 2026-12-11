@@ -186,6 +186,47 @@ public class CoalescingGateTests
         Assert.Equal(1, runs);
     }
 
+    [Fact]
+    public async Task SynchronousWork_HammeredAcrossThreads_NeverReturnsPreviousRoundValue()
+    {
+        const int Callers = 64;
+        const int Rounds = 200;
+        const int CallsPerCaller = 4;
+        var gate = new CoalescingGate();
+
+        for (var round = 0; round < Rounds; round++)
+        {
+            var current = round;
+            var start = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var tasks = new Task<int>[Callers];
+            for (var i = 0; i < Callers; i++)
+            {
+                // Each caller returns the number of results that did not belong to this round.
+                tasks[i] = Task.Run(async () =>
+                {
+                    await start.Task.ConfigureAwait(false);
+                    var stale = 0;
+                    for (var j = 0; j < CallsPerCaller; j++)
+                    {
+                        var (value, _) = await gate.RunAsync("k", () => Task.FromResult(current)).ConfigureAwait(false);
+                        if (value != current)
+                        {
+                            stale++;
+                        }
+                    }
+
+                    return stale;
+                });
+            }
+
+            start.SetResult();
+            var staleCounts = await Task.WhenAll(tasks).WaitAsync(TimeSpan.FromSeconds(5));
+
+            Assert.Equal(0, staleCounts.Sum());
+            Assert.Equal(0, gate.InFlightCount);
+        }
+    }
+
     private static async Task FollowAndBlockAsync(CoalescingGate gate, ManualResetEventSlim releaseFollower)
     {
         // ConfigureAwait(false) keeps the continuation on the thread that completes the shared task, the way

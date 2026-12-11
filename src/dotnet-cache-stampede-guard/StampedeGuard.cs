@@ -208,9 +208,9 @@ public sealed class StampedeGuard : IDisposable, IAsyncDisposable
         StampedeGuardPolicy policy,
         CancellationToken cancellationToken)
     {
-        var (envelope, coalesced) = await Gate.RunAsync(
+        var ((envelope, loaded), coalesced) = await Gate.RunAsync(
             gateKey,
-            originToken => RunOriginAsync(store, storeKey, factory, policy, originToken),
+            originToken => LoadOrRunOriginAsync(store, storeKey, factory, policy, originToken),
             cancellationToken).ConfigureAwait(false);
 
         if (coalesced)
@@ -218,7 +218,7 @@ public sealed class StampedeGuard : IDisposable, IAsyncDisposable
             Metrics.CoalescedWait();
         }
 
-        var source = coalesced ? EntrySource.Coalesced : EntrySource.Origin;
+        var source = coalesced ? EntrySource.Coalesced : loaded ? EntrySource.Cache : EntrySource.Origin;
         var age = _time.GetUtcNow() - envelope.ComputedAt;
         age = age < TimeSpan.Zero ? TimeSpan.Zero : age;
         if (envelope.IsNegative)
@@ -227,6 +227,26 @@ public sealed class StampedeGuard : IDisposable, IAsyncDisposable
         }
 
         return new StaleEntry<T>(envelope.Value, source, age);
+    }
+
+    // Runs inside the flight. A caller that missed the store before the previous flight wrote its envelope can
+    // join a new flight after that flight has retired; re-reading here returns the envelope instead of
+    // calling the origin again. Returns whether the envelope came from the store.
+    private async Task<(CacheEnvelope<T> Envelope, bool Loaded)> LoadOrRunOriginAsync<T>(
+        IEnvelopeStore store,
+        string storeKey,
+        Func<CancellationToken, ValueTask<T>> factory,
+        StampedeGuardPolicy policy,
+        CancellationToken cancellationToken)
+    {
+        var stored = _serializer.Deserialize<T>(await store.GetAsync(storeKey, cancellationToken).ConfigureAwait(false));
+        var now = _time.GetUtcNow();
+        if (stored is not null && stored.ComputedAt - now <= _options.MaxClockSkew && stored.IsUsable(now) && stored.IsFresh(now))
+        {
+            return (stored, true);
+        }
+
+        return (await RunOriginAsync(store, storeKey, factory, policy, cancellationToken).ConfigureAwait(false), false);
     }
 
     private async Task<CacheEnvelope<T>> RunOriginAsync<T>(

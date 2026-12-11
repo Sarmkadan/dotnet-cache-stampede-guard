@@ -187,6 +187,44 @@ public class StampedeGuardTests
     }
 
     [Fact]
+    public async Task ConcurrentMisses_AcrossThreads_OneOriginCallPerRound()
+    {
+        using var f = new GuardFixture();
+        const int Callers = 64;
+        const int Rounds = 200;
+        for (var round = 0; round < Rounds; round++)
+        {
+            var key = "stress-" + round;
+            var expected = "v" + round;
+            var calls = 0;
+            async ValueTask<string?> Origin(CancellationToken _)
+            {
+                Interlocked.Increment(ref calls);
+                await Task.Yield();
+                return expected;
+            }
+
+            var start = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var tasks = new Task<StaleEntry<string?>>[Callers];
+            for (var i = 0; i < Callers; i++)
+            {
+                tasks[i] = Task.Run(async () =>
+                {
+                    await start.Task.ConfigureAwait(false);
+                    return await f.Guard.GetOrComputeEntryAsync(f.Store, key, Origin).ConfigureAwait(false);
+                });
+            }
+
+            start.SetResult();
+            var entries = await Task.WhenAll(tasks).WaitAsync(TimeSpan.FromSeconds(5));
+
+            Assert.Equal(1, calls);
+            Assert.Equal(1, entries.Count(e => e.Source == EntrySource.Origin));
+            Assert.All(entries, e => Assert.Equal(expected, e.Value));
+        }
+    }
+
+    [Fact]
     public async Task DifferentValueTypes_SameKey_DoNotShareFlight()
     {
         using var f = new GuardFixture();
