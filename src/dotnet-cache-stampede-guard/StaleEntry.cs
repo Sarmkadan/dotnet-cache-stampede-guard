@@ -39,6 +39,18 @@ public enum EntrySource
 /// </param>
 public sealed record StaleEntry<T>(T? Value, EntrySource Source, TimeSpan Age, Exception? Error = null, bool IsNegative = false)
 {
+    private TimeSpan _age = Age < TimeSpan.Zero ? TimeSpan.Zero : Age;
+
+    /// <summary>
+    /// Gets the time elapsed since the value was computed. A negative age, which happens when the node that wrote the
+    /// entry has a clock ahead of this node, is reported as <see cref="TimeSpan.Zero"/>, including through <c>with</c> expressions.
+    /// </summary>
+    public TimeSpan Age
+    {
+        get => _age;
+        init => _age = value < TimeSpan.Zero ? TimeSpan.Zero : value;
+    }
+
     /// <summary>Gets a value indicating whether the value is past its soft TTL.</summary>
     public bool IsStale => Source is EntrySource.StaleWhileRevalidate or EntrySource.StaleOnError;
 }

@@ -1,3 +1,5 @@
+using Microsoft.Extensions.Time.Testing;
+
 namespace CacheStampedeGuard.Tests;
 
 public class StampedeGuardTests
@@ -425,5 +427,20 @@ public class StampedeGuardTests
     {
         using var f = new GuardFixture();
         await Assert.ThrowsAsync<ArgumentException>(async () => await f.Guard.GetOrComputeAsync(f.Store, "", f.Counting("v")));
+    }
+
+    [Fact]
+    public async Task EntryWrittenByNodeWithClockAhead_ReportsZeroAge()
+    {
+        using var f = new GuardFixture();
+        var aheadClock = new FakeTimeProvider(new DateTimeOffset(2026, 3, 1, 12, 0, 3, TimeSpan.Zero));
+        using var writer = new StampedeGuard(new StampedeGuardOptions { DefaultPolicy = Policy() }, aheadClock);
+        await writer.GetOrComputeAsync(f.Store, "k", _ => ValueTask.FromResult<string?>("v"));
+
+        var entry = await f.Guard.GetOrComputeEntryAsync(f.Store, "k", f.Counting("other"));
+
+        Assert.Equal(EntrySource.Cache, entry.Source);
+        Assert.Equal("v", entry.Value);
+        Assert.Equal(TimeSpan.Zero, entry.Age);
     }
 }
