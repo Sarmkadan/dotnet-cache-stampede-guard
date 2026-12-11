@@ -467,6 +467,47 @@ public class StampedeGuardTests
     }
 
     [Fact]
+    public async Task RandomSource_NaN_DoesNotDisableCaching()
+    {
+        using var f = new GuardFixture(Policy(p => p with { JitterRatio = 0.1 }));
+        f.Random.Value = double.NaN;
+
+        var first = await f.Guard.GetOrComputeEntryAsync(f.Store, "k", f.Counting("v1"));
+        var second = await f.Guard.GetOrComputeEntryAsync(f.Store, "k", f.Counting("v2"));
+
+        Assert.Equal(EntrySource.Origin, first.Source);
+        Assert.Equal(EntrySource.Cache, second.Source);
+        Assert.Equal(1, f.Calls);
+    }
+
+    [Fact]
+    public async Task RandomSource_Negative_NeverShortensTtl()
+    {
+        using var f = new GuardFixture(Policy(p => p with { JitterRatio = 0.1 }));
+        f.Random.Value = -5;
+
+        await f.Guard.GetOrComputeAsync(f.Store, "k", f.Counting("v1"));
+        f.Time.Advance(TimeSpan.FromSeconds(59));
+        var entry = await f.Guard.GetOrComputeEntryAsync(f.Store, "k", f.Counting("v2"));
+
+        Assert.Equal(EntrySource.Cache, entry.Source);
+        Assert.Equal(1, f.Calls);
+    }
+
+    [Fact]
+    public async Task RandomSource_AboveOne_IsClampedBelowOne()
+    {
+        using var f = new GuardFixture(Policy(p => p with { JitterRatio = 0.1 }));
+        f.Random.Value = 7;
+
+        await f.Guard.GetOrComputeAsync(f.Store, "k", f.Counting("v1"));
+        var stored = new EnvelopeSerializer().Deserialize<string>(await f.Store.GetAsync("k", default));
+
+        Assert.NotNull(stored);
+        Assert.True(stored.SoftTtl <= TimeSpan.FromSeconds(66), $"SoftTtl was {stored.SoftTtl}");
+    }
+
+    [Fact]
     public async Task CorruptPayload_IsTreatedAsMiss()
     {
         using var f = new GuardFixture();

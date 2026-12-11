@@ -38,7 +38,12 @@ public sealed class StampedeGuard : IDisposable, IAsyncDisposable
         }
 
         _time = timeProvider ?? TimeProvider.System;
-        _random = _options.RandomSource ?? Random.Shared.NextDouble;
+        var source = _options.RandomSource ?? Random.Shared.NextDouble;
+        _random = () =>
+        {
+            var v = source();
+            return double.IsNaN(v) || v < 0 ? 0 : v >= 1 ? double.BitDecrement(1.0) : v;
+        };
         _serializer = new EnvelopeSerializer(_options.JsonSerializerOptions);
         _ownsMetrics = metrics is null;
         Metrics = metrics ?? new StampedeGuardMetrics();
