@@ -5,7 +5,7 @@ namespace CacheStampedeGuard;
 /// <summary>
 /// <see cref="IEnvelopeStore"/> over an <see cref="IDistributedCache"/>.
 /// </summary>
-public sealed class DistributedCacheEnvelopeStore : IEnvelopeStore
+public sealed class DistributedCacheEnvelopeStore : IEnvelopeStore, IEnvelopeStoreScope
 {
     private static readonly TimeSpan MaxRelativeExpiration = TimeSpan.FromDays(3650);
 
@@ -41,4 +41,6 @@ public sealed class DistributedCacheEnvelopeStore : IEnvelopeStore
 
         await _cache.SetAsync(key, payload, options, cancellationToken).ConfigureAwait(false);
     }
+
+    object IEnvelopeStoreScope.Scope => _cache;
 }

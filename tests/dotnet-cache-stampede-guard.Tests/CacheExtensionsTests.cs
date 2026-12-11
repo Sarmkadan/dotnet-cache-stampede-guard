@@ -100,4 +100,104 @@ public class CacheExtensionsTests
         Assert.Null(await store.GetAsync("nope", CancellationToken.None));
         Assert.False(cache.Contains("nope"));
     }
+
+    [Fact]
+    public async Task SeparateStoreWrappers_OverSameDistributedCache_Coalesce()
+    {
+        var cache = NewDistributed();
+        using var guard = new StampedeGuard();
+        var release = new TaskCompletionSource<string>();
+        var calls = 0;
+        ValueTask<string> Slow(CancellationToken _)
+        {
+            calls++;
+            return new ValueTask<string>(release.Task);
+        }
+
+        var a = guard.GetOrComputeEntryAsync(new DistributedCacheEnvelopeStore(cache), "k", Slow).AsTask();
+        var b = guard.GetOrComputeEntryAsync(new DistributedCacheEnvelopeStore(cache), "k", Slow).AsTask();
+        release.SetResult("x");
+        var results = await Task.WhenAll(a, b);
+
+        Assert.Equal(1, calls);
+        Assert.Single(results, r => r.Source == EntrySource.Origin);
+        Assert.Single(results, r => r.Source == EntrySource.Coalesced);
+        Assert.All(results, r => Assert.Equal("x", r.Value));
+    }
+
+    [Fact]
+    public async Task StoreWrapper_And_ExtensionMethod_Coalesce()
+    {
+        var cache = NewDistributed();
+        using var guard = new StampedeGuard();
+        var release = new TaskCompletionSource<string>();
+        var calls = 0;
+        ValueTask<string> Slow(CancellationToken _)
+        {
+            calls++;
+            return new ValueTask<string>(release.Task);
+        }
+
+        var a = guard.GetOrComputeEntryAsync(new DistributedCacheEnvelopeStore(cache), "k", Slow).AsTask();
+        var b = cache.GetOrComputeEntryAsync("k", Slow, guard: guard).AsTask();
+        release.SetResult("x");
+        var results = await Task.WhenAll(a, b);
+
+        Assert.Equal(1, calls);
+        Assert.All(results, r => Assert.Equal("x", r.Value));
+    }
+
+    [Fact]
+    public async Task SeparateStoreWrappers_OverSameHybridCache_Coalesce()
+    {
+        var cache = new FakeHybridCache();
+        using var guard = new StampedeGuard();
+        var release = new TaskCompletionSource<string>();
+        var calls = 0;
+        ValueTask<string> Slow(CancellationToken _)
+        {
+            calls++;
+            return new ValueTask<string>(release.Task);
+        }
+
+        var a = guard.GetOrComputeEntryAsync(new HybridCacheEnvelopeStore(cache), "k", Slow).AsTask();
+        var b = guard.GetOrComputeEntryAsync(new HybridCacheEnvelopeStore(cache), "k", Slow).AsTask();
+        release.SetResult("x");
+        var results = await Task.WhenAll(a, b);
+
+        Assert.Equal(1, calls);
+        Assert.Single(results, r => r.Source == EntrySource.Origin);
+        Assert.Single(results, r => r.Source == EntrySource.Coalesced);
+        Assert.All(results, r => Assert.Equal("x", r.Value));
+    }
+
+    [Fact]
+    public async Task SeparateCaches_StillDoNotCoalesce()
+    {
+        var cacheA = NewDistributed();
+        var cacheB = NewDistributed();
+        using var guard = new StampedeGuard();
+        var release = new TaskCompletionSource<string>();
+        var calls = 0;
+        ValueTask<string> Slow(CancellationToken _)
+        {
+            calls++;
+            return new ValueTask<string>(release.Task);
+        }
+
+        var a = guard.GetOrComputeEntryAsync(new DistributedCacheEnvelopeStore(cacheA), "k", Slow).AsTask();
+        var b = guard.GetOrComputeEntryAsync(new DistributedCacheEnvelopeStore(cacheB), "k", Slow).AsTask();
+        release.SetResult("x");
+        await Task.WhenAll(a, b);
+
+        Assert.Equal(2, calls);
+    }
+
+    [Fact]
+    public async Task NullStore_ThrowsArgumentNullException()
+    {
+        using var guard = new StampedeGuard();
+
+        await Assert.ThrowsAsync<ArgumentNullException>(async () => await guard.GetOrComputeEntryAsync<int>((IEnvelopeStore)null!, "k", _ => ValueTask.FromResult(1)));
+    }
 }

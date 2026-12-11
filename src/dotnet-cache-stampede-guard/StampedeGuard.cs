@@ -68,7 +68,7 @@ public sealed class StampedeGuard : IDisposable
         Func<CancellationToken, ValueTask<T>> factory,
         StampedeGuardPolicy? policy = null,
         CancellationToken cancellationToken = default)
-        => GetOrComputeEntryAsync(store, store, key, factory, policy, cancellationToken);
+        => GetOrComputeEntryAsync((store as IEnvelopeStoreScope)?.Scope ?? store, store, key, factory, policy, cancellationToken);
 
     internal async ValueTask<StaleEntry<T>> GetOrComputeEntryAsync<T>(
         object scope,

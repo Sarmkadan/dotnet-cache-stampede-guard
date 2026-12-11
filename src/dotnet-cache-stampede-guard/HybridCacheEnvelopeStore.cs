@@ -6,7 +6,7 @@ namespace CacheStampedeGuard;
 /// <see cref="IEnvelopeStore"/> over a <see cref="HybridCache"/>. Reads probe the cache without
 /// populating it; writes set both local and distributed tiers to the hard TTL.
 /// </summary>
-public sealed class HybridCacheEnvelopeStore : IEnvelopeStore
+public sealed class HybridCacheEnvelopeStore : IEnvelopeStore, IEnvelopeStoreScope
 {
     private static readonly HybridCacheEntryOptions ProbeOptions = new()
     {
@@ -39,4 +39,6 @@ public sealed class HybridCacheEnvelopeStore : IEnvelopeStore
             new HybridCacheEntryOptions { Expiration = timeToLive, LocalCacheExpiration = timeToLive },
             tags: null,
             cancellationToken);
+
+    object IEnvelopeStoreScope.Scope => _cache;
 }
