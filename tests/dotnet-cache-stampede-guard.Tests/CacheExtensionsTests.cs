@@ -49,6 +49,34 @@ public class CacheExtensionsTests
     }
 
     [Fact]
+    public async Task DistributedCache_HardTtlMaxValue_Works()
+    {
+        var cache = NewDistributed();
+        using var guard = new StampedeGuard();
+        var calls = 0;
+        ValueTask<int> Factory(CancellationToken _) => ValueTask.FromResult(++calls == 1 ? 7 : -1);
+        var policy = new StampedeGuardPolicy { SoftTtl = TimeSpan.FromMinutes(1), HardTtl = TimeSpan.MaxValue, JitterRatio = 0, EarlyRefresh = null };
+
+        var first = await cache.GetOrComputeEntryAsync("forever", Factory, policy, guard);
+        var second = await cache.GetOrComputeEntryAsync("forever", Factory, policy, guard);
+
+        Assert.Equal(EntrySource.Origin, first.Source);
+        Assert.Equal(EntrySource.Cache, second.Source);
+        Assert.Equal(7, second.Value);
+        Assert.Equal(1, calls);
+    }
+
+    [Fact]
+    public async Task DistributedCacheEnvelopeStore_HugeTtl_StoresWithoutExpiry()
+    {
+        var store = new DistributedCacheEnvelopeStore(NewDistributed());
+
+        await store.SetAsync("k", [1], TimeSpan.MaxValue, CancellationToken.None);
+
+        Assert.Equal([1], await store.GetAsync("k", CancellationToken.None));
+    }
+
+    [Fact]
     public async Task HybridCache_ProbeDoesNotPopulate_AndSetWritesEnvelope()
     {
         var cache = new FakeHybridCache();

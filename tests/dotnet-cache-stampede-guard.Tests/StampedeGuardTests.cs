@@ -381,6 +381,36 @@ public class StampedeGuardTests
     }
 
     [Fact]
+    public async Task StoredEnvelopeWithHugeTtl_IsServed_NotThrown()
+    {
+        var store = new DictionaryStore();
+        var computedTicks = new DateTimeOffset(2026, 3, 1, 12, 0, 0, TimeSpan.Zero).UtcTicks;
+        store.Items["k"] = System.Text.Encoding.UTF8.GetBytes(
+            $"{{\"v\":\"x\",\"c\":{computedTicks},\"d\":0,\"s\":600000000,\"h\":{long.MaxValue}}}");
+        using var f = new GuardFixture();
+
+        var entry = await f.Guard.GetOrComputeEntryAsync(store, "k", f.Counting("v"));
+
+        Assert.Equal("x", entry.Value);
+        Assert.Equal(EntrySource.Cache, entry.Source);
+        Assert.Equal(0, f.Calls);
+    }
+
+    private sealed class DictionaryStore : IEnvelopeStore
+    {
+        public Dictionary<string, byte[]> Items { get; } = new(StringComparer.Ordinal);
+
+        public ValueTask<byte[]?> GetAsync(string key, CancellationToken cancellationToken)
+            => ValueTask.FromResult(Items.TryGetValue(key, out var payload) ? payload : null);
+
+        public ValueTask SetAsync(string key, byte[] payload, TimeSpan timeToLive, CancellationToken cancellationToken)
+        {
+            Items[key] = payload;
+            return ValueTask.CompletedTask;
+        }
+    }
+
+    [Fact]
     public async Task KeyPrefix_IsAppliedToStoreKeys()
     {
         var store = new InMemoryEnvelopeStore();

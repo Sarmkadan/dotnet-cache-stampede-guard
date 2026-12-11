@@ -18,15 +18,30 @@ public sealed record CacheEnvelope<T>(
     TimeSpan HardTtl,
     bool IsNegative = false)
 {
-    /// <summary>Gets the instant at which the entry becomes stale.</summary>
-    public DateTimeOffset SoftExpiresAt => ComputedAt + SoftTtl;
+    /// <summary>Gets the instant at which the entry becomes stale; saturates at <see cref="DateTimeOffset.MaxValue"/>.</summary>
+    public DateTimeOffset SoftExpiresAt => SaturatingAdd(ComputedAt, SoftTtl);
 
-    /// <summary>Gets the instant at which the entry must no longer be served.</summary>
-    public DateTimeOffset HardExpiresAt => ComputedAt + HardTtl;
+    /// <summary>Gets the instant at which the entry must no longer be served; saturates at <see cref="DateTimeOffset.MaxValue"/>.</summary>
+    public DateTimeOffset HardExpiresAt => SaturatingAdd(ComputedAt, HardTtl);
 
     /// <summary>Returns <c>true</c> when <paramref name="now"/> is before the soft expiry.</summary>
     public bool IsFresh(DateTimeOffset now) => now < SoftExpiresAt;
 
     /// <summary>Returns <c>true</c> when <paramref name="now"/> is before the hard expiry.</summary>
     public bool IsUsable(DateTimeOffset now) => now < HardExpiresAt;
+
+    private static DateTimeOffset SaturatingAdd(DateTimeOffset instant, TimeSpan ttl)
+    {
+        if (ttl.Ticks > DateTimeOffset.MaxValue.UtcTicks - instant.UtcTicks)
+        {
+            return DateTimeOffset.MaxValue;
+        }
+
+        if (ttl.Ticks < DateTimeOffset.MinValue.UtcTicks - instant.UtcTicks)
+        {
+            return DateTimeOffset.MinValue;
+        }
+
+        return instant + ttl;
+    }
 }
