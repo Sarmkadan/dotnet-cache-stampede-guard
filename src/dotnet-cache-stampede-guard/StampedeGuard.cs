@@ -32,6 +32,11 @@ public sealed class StampedeGuard : IDisposable, IAsyncDisposable
     {
         _options = options ?? new StampedeGuardOptions();
         _options.DefaultPolicy.Validate();
+        if (_options.MaxClockSkew < TimeSpan.Zero)
+        {
+            throw new ArgumentOutOfRangeException(nameof(options), _options.MaxClockSkew, "MaxClockSkew must not be negative.");
+        }
+
         _time = timeProvider ?? TimeProvider.System;
         _random = _options.RandomSource ?? Random.Shared.NextDouble;
         _serializer = new EnvelopeSerializer(_options.JsonSerializerOptions);
@@ -97,6 +102,10 @@ public sealed class StampedeGuard : IDisposable, IAsyncDisposable
         var gateKey = string.Concat(ScopeId(scope), "|", typeof(T).FullName, "|", storeKey);
         var envelope = _serializer.Deserialize<T>(await store.GetAsync(storeKey, cancellationToken).ConfigureAwait(false));
         var now = _time.GetUtcNow();
+        if (envelope is not null && envelope.ComputedAt - now > _options.MaxClockSkew)
+        {
+            envelope = null;
+        }
 
         if (envelope is not null && envelope.IsUsable(now))
         {

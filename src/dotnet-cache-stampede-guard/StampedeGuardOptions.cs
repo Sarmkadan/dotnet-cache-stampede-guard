@@ -21,4 +21,10 @@ public sealed class StampedeGuardOptions
 
     /// <summary>Gets or sets an optional prefix applied to every cache key.</summary>
     public string KeyPrefix { get; set; } = string.Empty;
+
+    /// <summary>
+    /// Gets or sets how far an envelope's <c>ComputedAt</c> may lie after the local clock before the
+    /// envelope is treated as a miss and recomputed. Must not be negative; a zero value tolerates no skew.
+    /// </summary>
+    public TimeSpan MaxClockSkew { get; set; } = TimeSpan.FromSeconds(30);
 }

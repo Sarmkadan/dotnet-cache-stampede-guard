@@ -504,4 +504,36 @@ public class StampedeGuardTests
         Assert.Equal("v", entry.Value);
         Assert.Equal(TimeSpan.Zero, entry.Age);
     }
+
+    [Fact]
+    public async Task FutureDatedEnvelope_BeyondSkew_IsRecomputed()
+    {
+        using var f = new GuardFixture();
+        var future = new CacheEnvelope<string>("old", f.Time.GetUtcNow().AddHours(1), TimeSpan.Zero, TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(5));
+        await f.Store.SetAsync("k", new EnvelopeSerializer().Serialize(future), TimeSpan.FromMinutes(5), CancellationToken.None);
+
+        var entry = await f.Guard.GetOrComputeEntryAsync(f.Store, "k", f.Counting("new"));
+
+        Assert.Equal(EntrySource.Origin, entry.Source);
+        Assert.Equal("new", entry.Value);
+    }
+
+    [Fact]
+    public async Task FutureDatedEnvelope_WithinSkew_IsServed()
+    {
+        using var f = new GuardFixture();
+        var future = new CacheEnvelope<string>("old", f.Time.GetUtcNow().AddSeconds(10), TimeSpan.Zero, TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(5));
+        await f.Store.SetAsync("k", new EnvelopeSerializer().Serialize(future), TimeSpan.FromMinutes(5), CancellationToken.None);
+
+        var entry = await f.Guard.GetOrComputeEntryAsync(f.Store, "k", f.Counting("new"));
+
+        Assert.Equal(EntrySource.Cache, entry.Source);
+        Assert.Equal("old", entry.Value);
+    }
+
+    [Fact]
+    public void MaxClockSkew_Negative_Throws()
+    {
+        Assert.Throws<ArgumentOutOfRangeException>(() => new StampedeGuard(new StampedeGuardOptions { MaxClockSkew = TimeSpan.FromSeconds(-1) }));
+    }
 }
