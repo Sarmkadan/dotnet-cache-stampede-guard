@@ -63,7 +63,7 @@ The same `GetOrComputeAsync` / `GetOrComputeEntryAsync` extensions exist for `Hy
 
 Meter `CacheStampedeGuard`: `stampede_guard.early_refreshes`, `stampede_guard.coalesced_waits`,
 `stampede_guard.stale_serves` (tag `reason` = `revalidate` | `error`), `stampede_guard.origin_calls`,
-`stampede_guard.negative_hits`, `stampede_guard.refresh_failures`.
+`stampede_guard.negative_hits`, `stampede_guard.refresh_failures`, `stampede_guard.store_write_failures` (failed cache writes that were ignored and still returned the origin value).
 
 ### Comparing policies with the simulator
 

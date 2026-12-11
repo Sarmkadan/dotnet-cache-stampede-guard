@@ -118,6 +118,51 @@ public class StampedeGuardTests
     }
 
     [Fact]
+    public async Task StoreWriteFailure_StillReturnsOriginValue()
+    {
+        using var f = new GuardFixture();
+
+        var entry = await f.Guard.GetOrComputeEntryAsync(new ThrowingStore(), "k", f.Counting("v"));
+
+        Assert.Equal(EntrySource.Origin, entry.Source);
+        Assert.Equal("v", entry.Value);
+        Assert.Equal(1, f.Calls);
+        Assert.Equal(1, f.Guard.Metrics.StoreWriteFailureCount);
+    }
+
+    [Fact]
+    public async Task StoreWriteFailure_NegativeResult_StillReturnsNegative()
+    {
+        using var f = new GuardFixture();
+        var policy = Policy(p => p with { NegativeTtl = TimeSpan.FromSeconds(10) });
+
+        var entry = await f.Guard.GetOrComputeEntryAsync(new ThrowingStore(), "missing", f.Counting(null!), policy);
+
+        Assert.Equal(EntrySource.Origin, entry.Source);
+        Assert.True(entry.IsNegative);
+        Assert.Null(entry.Value);
+        Assert.Equal(1, f.Calls);
+        Assert.Equal(1, f.Guard.Metrics.StoreWriteFailureCount);
+    }
+
+    [Fact]
+    public async Task StoreWriteCancellation_Propagates()
+    {
+        using var f = new GuardFixture();
+        using var cts = new CancellationTokenSource();
+        var store = new ThrowingStore(token =>
+        {
+            cts.Cancel();
+            return new OperationCanceledException(token);
+        });
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(async () =>
+            await f.Guard.GetOrComputeEntryAsync(store, "k", f.Counting("v"), null, cts.Token));
+
+        Assert.Equal(0, f.Guard.Metrics.StoreWriteFailureCount);
+    }
+
+    [Fact]
     public async Task ConcurrentMisses_AreCoalescedIntoOneOriginCall()
     {
         using var f = new GuardFixture();
@@ -457,6 +502,15 @@ public class StampedeGuardTests
         Assert.Equal("x", entry.Value);
         Assert.Equal(EntrySource.Cache, entry.Source);
         Assert.Equal(0, f.Calls);
+    }
+
+    private sealed class ThrowingStore(Func<CancellationToken, Exception>? fault = null) : IEnvelopeStore
+    {
+        public ValueTask<byte[]?> GetAsync(string key, CancellationToken cancellationToken)
+            => ValueTask.FromResult<byte[]?>(null);
+
+        public ValueTask SetAsync(string key, byte[] payload, TimeSpan timeToLive, CancellationToken cancellationToken)
+            => ValueTask.FromException(fault?.Invoke(cancellationToken) ?? new InvalidOperationException("write failed"));
     }
 
     private sealed class DictionaryStore : IEnvelopeStore

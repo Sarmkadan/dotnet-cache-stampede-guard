@@ -245,7 +245,7 @@ public sealed class StampedeGuard : IDisposable, IAsyncDisposable
             {
                 var jittered = Jitter(negativeTtl, policy.JitterRatio);
                 envelope = envelope with { SoftTtl = jittered, HardTtl = jittered };
-                await store.SetAsync(storeKey, _serializer.Serialize(envelope), jittered, cancellationToken).ConfigureAwait(false);
+                await TryStoreAsync(store, storeKey, () => _serializer.Serialize(envelope), jittered, cancellationToken).ConfigureAwait(false);
             }
 
             return envelope;
@@ -255,8 +255,36 @@ public sealed class StampedeGuard : IDisposable, IAsyncDisposable
         var soft = Scale(policy.SoftTtl, factor);
         var hard = Scale(policy.HardTtl, factor);
         envelope = new CacheEnvelope<T>(value, now, duration, soft, hard);
-        await store.SetAsync(storeKey, _serializer.Serialize(envelope), hard, cancellationToken).ConfigureAwait(false);
+        await TryStoreAsync(store, storeKey, () => _serializer.Serialize(envelope), hard, cancellationToken).ConfigureAwait(false);
         return envelope;
+    }
+
+    /// <summary>
+    /// Writes the envelope on a best-effort basis. A failed write (store error, serialization error) is counted and
+    /// ignored so the origin value still reaches the caller and coalesced followers. Cancellation of
+    /// <paramref name="cancellationToken"/> still propagates.
+    /// </summary>
+    private async Task TryStoreAsync(
+        IEnvelopeStore store,
+        string key,
+        Func<byte[]> serialize,
+        TimeSpan ttl,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            await store.SetAsync(key, serialize(), ttl, cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException ex) when (ex.CancellationToken == cancellationToken)
+        {
+            throw;
+        }
+#pragma warning disable CA1031 // A cache write is an optimisation: a failed write must not fail the read that produced the value.
+        catch (Exception)
+#pragma warning restore CA1031
+        {
+            Metrics.StoreWriteFailure();
+        }
     }
 
     private void StartBackgroundRefresh<T>(

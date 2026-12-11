@@ -16,6 +16,7 @@ public sealed class StampedeGuardMetrics : IDisposable
     private long _originCallCount;
     private long _negativeHitCount;
     private long _refreshFailureCount;
+    private long _storeWriteFailureCount;
     private readonly Meter _meter;
     private readonly bool _ownsMeter;
     private readonly Counter<long> _earlyRefreshes;
@@ -24,6 +25,7 @@ public sealed class StampedeGuardMetrics : IDisposable
     private readonly Counter<long> _originCalls;
     private readonly Counter<long> _negativeHits;
     private readonly Counter<long> _refreshFailures;
+    private readonly Counter<long> _storeWriteFailures;
 
     /// <summary>Creates the counters on a meter from <paramref name="meterFactory"/>, or a private meter.</summary>
     public StampedeGuardMetrics(IMeterFactory? meterFactory = null)
@@ -44,6 +46,7 @@ public sealed class StampedeGuardMetrics : IDisposable
         _originCalls = _meter.CreateCounter<long>("stampede_guard.origin_calls", description: "Origin factory invocations.");
         _negativeHits = _meter.CreateCounter<long>("stampede_guard.negative_hits", description: "Cached negative results served.");
         _refreshFailures = _meter.CreateCounter<long>("stampede_guard.refresh_failures", description: "Background refreshes that failed.");
+        _storeWriteFailures = _meter.CreateCounter<long>("stampede_guard.store_write_failures", description: "Envelope writes that failed and were ignored.");
     }
 
     /// <summary>Gets the number of early refreshes recorded by this instance.</summary>
@@ -63,6 +66,9 @@ public sealed class StampedeGuardMetrics : IDisposable
 
     /// <summary>Gets the number of failed background refreshes recorded by this instance.</summary>
     public long RefreshFailureCount => Interlocked.Read(ref _refreshFailureCount);
+
+    /// <summary>Gets the number of envelope writes that failed and were ignored by this instance.</summary>
+    public long StoreWriteFailureCount => Interlocked.Read(ref _storeWriteFailureCount);
 
     internal void EarlyRefresh()
     {
@@ -98,6 +104,12 @@ public sealed class StampedeGuardMetrics : IDisposable
     {
         Interlocked.Increment(ref _refreshFailureCount);
         _refreshFailures.Add(1);
+    }
+
+    internal void StoreWriteFailure()
+    {
+        Interlocked.Increment(ref _storeWriteFailureCount);
+        _storeWriteFailures.Add(1);
     }
 
     /// <inheritdoc />
