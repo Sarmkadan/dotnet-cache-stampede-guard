@@ -17,10 +17,26 @@ public enum SimulationMode
 /// </summary>
 public sealed record LoadSimulationOptions
 {
+    /// <summary>
+    /// Upper bound for <see cref="Duration"/> multiplied by <see cref="RequestsPerSecond"/>; larger runs are rejected
+    /// by <see cref="Validate"/> before any request list is allocated.
+    /// </summary>
+    public const int MaxTotalRequests = 50_000_000;
+
+    /// <summary>
+    /// Upper bound for <see cref="RequestsPerSecond"/>. The simulated clock has 100 ns resolution, so the request
+    /// spacing is <c>floor(10^7 / RequestsPerSecond)</c> ticks; at this cap the spacing stays at 10 ticks or more.
+    /// </summary>
+    public const double MaxRequestsPerSecond = 1_000_000;
+
     /// <summary>Gets the simulated wall-clock duration of the run.</summary>
     public TimeSpan Duration { get; init; } = TimeSpan.FromMinutes(10);
 
-    /// <summary>Gets the request rate, evenly spaced.</summary>
+    /// <summary>
+    /// Gets the request rate, in requests per second; must be finite, positive and at most
+    /// <see cref="MaxRequestsPerSecond"/>. Requests are spaced by <c>floor(10^7 / RequestsPerSecond)</c> ticks
+    /// (100 ns each), so the effective rate is <c>10^7 / floor(10^7 / RequestsPerSecond)</c> requests per second.
+    /// </summary>
     public double RequestsPerSecond { get; init; } = 100;
 
     /// <summary>Gets the origin latency per call.</summary>
@@ -43,7 +59,18 @@ public sealed record LoadSimulationOptions
     /// </summary>
     public Func<TimeSpan, bool>? OriginFailsAt { get; init; }
 
+    /// <summary>
+    /// Gets the number of requests the run issues: <c>floor(Duration x RequestsPerSecond)</c>. Only meaningful
+    /// after <see cref="Validate"/> has succeeded.
+    /// </summary>
+    public int TotalRequests => (int)Math.Floor(Duration.TotalSeconds * RequestsPerSecond);
+
     /// <summary>Throws when the options are invalid.</summary>
+    /// <exception cref="ArgumentOutOfRangeException">
+    /// <see cref="Duration"/> is not positive, <see cref="RequestsPerSecond"/> is not a finite positive number of at most
+    /// <see cref="MaxRequestsPerSecond"/>, the number of requests exceeds <see cref="MaxTotalRequests"/>,
+    /// <see cref="OriginLatency"/> is negative, or <see cref="KeyCount"/> is below 1.
+    /// </exception>
     public void Validate()
     {
         if (Duration <= TimeSpan.Zero)
@@ -51,9 +78,23 @@ public sealed record LoadSimulationOptions
             throw new ArgumentOutOfRangeException(nameof(Duration), Duration, "Duration must be positive.");
         }
 
-        if (!(RequestsPerSecond > 0) || double.IsInfinity(RequestsPerSecond))
+        if (double.IsNaN(RequestsPerSecond) || !(RequestsPerSecond > 0) || double.IsInfinity(RequestsPerSecond))
         {
             throw new ArgumentOutOfRangeException(nameof(RequestsPerSecond), RequestsPerSecond, "RequestsPerSecond must be a positive finite number.");
+        }
+
+        if (RequestsPerSecond > MaxRequestsPerSecond)
+        {
+            throw new ArgumentOutOfRangeException(nameof(RequestsPerSecond), RequestsPerSecond, "RequestsPerSecond must not exceed 1000000; the simulated clock has 100 ns resolution.");
+        }
+
+        var total = Duration.TotalSeconds * RequestsPerSecond;
+        if (total > MaxTotalRequests)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(Duration),
+                Duration,
+                FormattableString.Invariant($"Duration x RequestsPerSecond is {total:N0} requests; the simulator supports at most {MaxTotalRequests:N0}. Shorten Duration or lower RequestsPerSecond."));
         }
 
         if (OriginLatency < TimeSpan.Zero)

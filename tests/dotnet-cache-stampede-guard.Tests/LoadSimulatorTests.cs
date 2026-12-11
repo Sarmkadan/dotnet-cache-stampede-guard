@@ -78,4 +78,66 @@ public class LoadSimulatorTests
     {
         await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => LoadSimulator.RunAsync(Base with { RequestsPerSecond = 0 }));
     }
+
+    [Theory]
+    [InlineData(0d)]
+    [InlineData(-1d)]
+    [InlineData(double.NaN)]
+    [InlineData(double.PositiveInfinity)]
+    [InlineData(1_000_001d)]
+    [InlineData(1e8)]
+    public void InvalidRate_Throws(double requestsPerSecond)
+    {
+        var options = Base with { RequestsPerSecond = requestsPerSecond };
+
+        var ex = Assert.Throws<ArgumentOutOfRangeException>(() => options.Validate());
+        Assert.Equal("RequestsPerSecond", ex.ParamName);
+    }
+
+    [Fact]
+    public async Task TooManyRequests_ThrowsBeforeAllocating()
+    {
+        var options = Base with { Duration = TimeSpan.FromDays(1), RequestsPerSecond = 1_000_000 };
+
+        var ex = Assert.Throws<ArgumentOutOfRangeException>(() => options.Validate());
+        Assert.Equal("Duration", ex.ParamName);
+        Assert.Contains("50,000,000", ex.Message, StringComparison.Ordinal);
+
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => LoadSimulator.RunAsync(options));
+    }
+
+    [Fact]
+    public void AtTheLimit_IsAccepted()
+    {
+        var options = Base with { Duration = TimeSpan.FromSeconds(50), RequestsPerSecond = 1_000_000 };
+
+        options.Validate();
+        Assert.Equal(50_000_000, options.TotalRequests);
+    }
+
+    [Fact]
+    public async Task TotalRequests_MatchesReport()
+    {
+        var report = await LoadSimulator.RunAsync(Base);
+
+        Assert.Equal(15000, Base.TotalRequests);
+        Assert.Equal(Base.TotalRequests, report.TotalRequests);
+    }
+
+    [Theory]
+    [InlineData("Duration")]
+    [InlineData("OriginLatency")]
+    [InlineData("KeyCount")]
+    public void OtherInvalidOptions_Throw(string paramName)
+    {
+        var options = paramName switch
+        {
+            "Duration" => Base with { Duration = TimeSpan.Zero },
+            "OriginLatency" => Base with { OriginLatency = TimeSpan.FromMilliseconds(-1) },
+            _ => Base with { KeyCount = 0 },
+        };
+
+        var ex = Assert.Throws<ArgumentOutOfRangeException>(() => options.Validate());
+        Assert.Equal(paramName, ex.ParamName);
+    }
 }
