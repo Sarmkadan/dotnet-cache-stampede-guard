@@ -7,9 +7,10 @@ namespace CacheStampedeGuard;
 /// Coordinates cache reads and origin calls: per-key single-flight, soft/hard TTL,
 /// probabilistic early refresh, stale-while-revalidate, serve-stale-on-error, jitter and negative caching.
 /// </summary>
-public sealed class StampedeGuard : IDisposable
+public sealed class StampedeGuard : IDisposable, IAsyncDisposable
 {
-    private static readonly Lazy<StampedeGuard> SharedInstance = new(() => new StampedeGuard());
+    private static readonly Lazy<StampedeGuard> SharedInstance = new(() => new StampedeGuard(isShared: true));
+    private static readonly TimeSpan BackgroundDrainBudget = TimeSpan.FromSeconds(10);
 
     private readonly ConditionalWeakTable<object, string> _scopeIds = new();
     private readonly ConcurrentDictionary<int, Task> _background = new();
@@ -18,8 +19,10 @@ public sealed class StampedeGuard : IDisposable
     private readonly Func<double> _random;
     private readonly EnvelopeSerializer _serializer;
     private readonly bool _ownsMetrics;
+    private readonly bool _isShared;
     private int _scopeCounter;
     private int _backgroundCounter;
+    private int _disposed;
 
     /// <summary>Creates a guard.</summary>
     /// <param name="options">Global options; defaults when null.</param>
@@ -35,6 +38,12 @@ public sealed class StampedeGuard : IDisposable
         _ownsMetrics = metrics is null;
         Metrics = metrics ?? new StampedeGuardMetrics();
         Gate = new CoalescingGate();
+    }
+
+    private StampedeGuard(bool isShared)
+        : this()
+    {
+        _isShared = isShared;
     }
 
     /// <summary>Gets a process-wide guard used by the extension methods when no guard is passed.</summary>
@@ -142,13 +151,39 @@ public sealed class StampedeGuard : IDisposable
         }
     }
 
-    /// <inheritdoc />
+    /// <summary>
+    /// Disposes the metrics owned by this guard. Idempotent, and a no-op for <see cref="Shared"/>, whose metrics stay published
+    /// for the life of the process. The guard remains usable afterwards.
+    /// </summary>
     public void Dispose()
     {
+        if (_isShared || Interlocked.Exchange(ref _disposed, 1) != 0)
+        {
+            return;
+        }
+
         if (_ownsMetrics)
         {
             Metrics.Dispose();
         }
+    }
+
+    /// <summary>
+    /// Waits up to 10 seconds for background refreshes to finish, then calls <see cref="Dispose"/>.
+    /// Refreshes still running after the budget are abandoned, not cancelled.
+    /// </summary>
+    public async ValueTask DisposeAsync()
+    {
+        try
+        {
+            await WhenBackgroundIdleAsync().WaitAsync(BackgroundDrainBudget, _time).ConfigureAwait(false);
+        }
+        catch (TimeoutException)
+        {
+            // Budget exhausted: give up waiting so shutdown is not blocked by a stuck origin call.
+        }
+
+        Dispose();
     }
 
     private async ValueTask<StaleEntry<T>> ComputeAsync<T>(
