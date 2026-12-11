@@ -142,6 +142,67 @@ public class StampedeGuardTests
     }
 
     [Fact]
+    public async Task DifferentValueTypes_SameKey_DoNotShareFlight()
+    {
+        using var f = new GuardFixture();
+        var release = new TaskCompletionSource<string?>();
+        var stringCalls = 0;
+        var intCalls = 0;
+        ValueTask<string?> SlowString(CancellationToken _)
+        {
+            Interlocked.Increment(ref stringCalls);
+            return new ValueTask<string?>(release.Task);
+        }
+
+        ValueTask<int> FastInt(CancellationToken _)
+        {
+            Interlocked.Increment(ref intCalls);
+            return ValueTask.FromResult(7);
+        }
+
+        var stringTask = f.Guard.GetOrComputeEntryAsync<string?>(f.Store, "k", SlowString).AsTask();
+        while (Volatile.Read(ref stringCalls) == 0)
+        {
+            await Task.Yield();
+        }
+
+        var intEntry = await f.Guard.GetOrComputeEntryAsync<int>(f.Store, "k", FastInt).AsTask().WaitAsync(TimeSpan.FromSeconds(10));
+
+        release.SetResult("s");
+        var stringEntry = await stringTask;
+
+        Assert.Equal(EntrySource.Origin, intEntry.Source);
+        Assert.Equal(7, intEntry.Value);
+        Assert.Equal(EntrySource.Origin, stringEntry.Source);
+        Assert.Equal("s", stringEntry.Value);
+        Assert.Equal(1, stringCalls);
+        Assert.Equal(1, intCalls);
+    }
+
+    [Fact]
+    public async Task SameValueType_SameKey_StillCoalesces()
+    {
+        using var f = new GuardFixture();
+        var release = new TaskCompletionSource<string?>();
+        var calls = 0;
+        ValueTask<string?> Slow(CancellationToken _)
+        {
+            Interlocked.Increment(ref calls);
+            return new ValueTask<string?>(release.Task);
+        }
+
+        var leader = f.Guard.GetOrComputeEntryAsync<string?>(f.Store, "k", Slow).AsTask();
+        var follower = f.Guard.GetOrComputeEntryAsync<string?>(f.Store, "k", Slow).AsTask();
+        release.SetResult("v");
+        var entries = await Task.WhenAll(leader, follower);
+
+        Assert.Equal(1, calls);
+        Assert.Equal(EntrySource.Origin, entries[0].Source);
+        Assert.Equal(EntrySource.Coalesced, entries[1].Source);
+        Assert.All(entries, e => Assert.Equal("v", e.Value));
+    }
+
+    [Fact]
     public async Task LeaderCancels_FollowerStillGetsValue()
     {
         using var f = new GuardFixture();

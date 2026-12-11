@@ -94,7 +94,7 @@ public sealed class StampedeGuard : IDisposable, IAsyncDisposable
         policy.Validate();
 
         var storeKey = _options.KeyPrefix + key;
-        var gateKey = ScopeId(scope) + "|" + storeKey;
+        var gateKey = string.Concat(ScopeId(scope), "|", typeof(T).FullName, "|", storeKey);
         var envelope = _serializer.Deserialize<T>(await store.GetAsync(storeKey, cancellationToken).ConfigureAwait(false));
         var now = _time.GetUtcNow();
 
