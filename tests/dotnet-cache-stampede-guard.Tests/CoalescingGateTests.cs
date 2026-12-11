@@ -131,4 +131,67 @@ public class CoalescingGateTests
         var next = await gate.RunAsync("k", () => Task.FromResult(4));
         Assert.Equal((4, false), next);
     }
+
+    [Fact]
+    public async Task Leader_IsNotBlockedByFollowerContinuations()
+    {
+        var gate = new CoalescingGate();
+        var release = new TaskCompletionSource<int>();
+        using var followerReleased = new ManualResetEventSlim(false);
+        Task? follower = null;
+
+        // The follower joins from inside the work delegate, so its continuation is registered on the shared
+        // completion source before the leader's.
+        Task<int> Work()
+        {
+            follower = FollowAndBlockAsync(gate, followerReleased);
+            return release.Task;
+        }
+
+        var leader = gate.RunAsync("k", Work);
+        // Complete the work on a thread-pool thread. A follower continuation that runs synchronously inside
+        // SetResult blocks this thread, so the completion must not return until the follower is released.
+        var completing = Task.Run(() => release.SetResult(11));
+
+        try
+        {
+            await completing.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Equal((11, false), await leader.WaitAsync(TimeSpan.FromSeconds(5)));
+        }
+        finally
+        {
+            followerReleased.Set();
+            await follower!.WaitAsync(TimeSpan.FromSeconds(15));
+        }
+    }
+
+    [Fact]
+    public async Task FollowerResult_StillSharedAndFlaggedCoalesced()
+    {
+        var gate = new CoalescingGate();
+        var release = new TaskCompletionSource<int>();
+        var runs = 0;
+        Task<int> Work()
+        {
+            Interlocked.Increment(ref runs);
+            return release.Task;
+        }
+
+        var leader = gate.RunAsync("k", Work);
+        var follower = gate.RunAsync("k", Work);
+        release.SetResult(21);
+
+        Assert.Equal((21, false), await leader);
+        Assert.Equal((21, true), await follower);
+        Assert.Equal(1, runs);
+    }
+
+    private static async Task FollowAndBlockAsync(CoalescingGate gate, ManualResetEventSlim releaseFollower)
+    {
+        // ConfigureAwait(false) keeps the continuation on the thread that completes the shared task, the way
+        // a plain caller without a synchronization context would run it.
+        await gate.RunAsync("k", () => Task.FromResult(0)).ConfigureAwait(false);
+        // Stands in for slow synchronous caller code after the await. Bounded so a failing run does not hang.
+        releaseFollower.Wait(TimeSpan.FromSeconds(10));
+    }
 }

@@ -163,7 +163,7 @@ public sealed class CoalescingGate
 
     private sealed class Flight
     {
-        public TaskCompletionSource<object?> Completion { get; } = new();
+        public TaskCompletionSource<object?> Completion { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         public CancellationTokenSource Origin { get; } = new();
 
