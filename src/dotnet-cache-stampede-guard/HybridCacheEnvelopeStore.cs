@@ -36,7 +36,7 @@ public sealed class HybridCacheEnvelopeStore : IEnvelopeStore, IEnvelopeStoreSco
         => _cache.SetAsync(
             key,
             payload,
-            new HybridCacheEntryOptions { Expiration = timeToLive, LocalCacheExpiration = timeToLive },
+            new HybridCacheEntryOptions { Expiration = StoreTtl.Clamp(timeToLive), LocalCacheExpiration = StoreTtl.Clamp(timeToLive) },
             tags: null,
             cancellationToken);
 

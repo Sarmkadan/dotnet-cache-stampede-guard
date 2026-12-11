@@ -1,4 +1,5 @@
 using Microsoft.Extensions.Caching.Distributed;
+using Microsoft.Extensions.Caching.Hybrid;
 using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.Options;
 
@@ -90,6 +91,31 @@ public class CacheExtensionsTests
         Assert.Equal("menu-1", second.Value);
         Assert.Equal(EntrySource.Cache, second.Source);
         Assert.Equal(1, cache.Writes);
+    }
+
+    [Fact]
+    public async Task DistributedStore_MaxValueTtl_DoesNotThrow()
+    {
+        var store = new DistributedCacheEnvelopeStore(NewDistributed());
+
+        await store.SetAsync("k", new byte[] { 1 }, TimeSpan.MaxValue, default);
+
+        Assert.Equal(new byte[] { 1 }, await store.GetAsync("k", default));
+    }
+
+    [Fact]
+    public async Task HybridStore_MaxValueTtl_IsClamped()
+    {
+        var cache = new RecordingHybridCache();
+        var store = new HybridCacheEnvelopeStore(cache);
+
+        await store.SetAsync("max", new byte[] { 1 }, TimeSpan.MaxValue, default);
+        await store.SetAsync("short", new byte[] { 2 }, TimeSpan.FromMinutes(5), default);
+
+        Assert.Equal(TimeSpan.FromDays(3650), cache.Recorded["max"].Expiration);
+        Assert.Equal(TimeSpan.FromDays(3650), cache.Recorded["max"].LocalCacheExpiration);
+        Assert.Equal(TimeSpan.FromMinutes(5), cache.Recorded["short"].Expiration);
+        Assert.Equal(TimeSpan.FromMinutes(5), cache.Recorded["short"].LocalCacheExpiration);
     }
 
     [Fact]
@@ -199,5 +225,29 @@ public class CacheExtensionsTests
         using var guard = new StampedeGuard();
 
         await Assert.ThrowsAsync<ArgumentNullException>(async () => await guard.GetOrComputeEntryAsync<int>((IEnvelopeStore)null!, "k", _ => ValueTask.FromResult(1)));
+    }
+
+    private sealed class RecordingHybridCache : HybridCache
+    {
+        public Dictionary<string, HybridCacheEntryOptions> Recorded { get; } = new(StringComparer.Ordinal);
+
+        public override ValueTask<T> GetOrCreateAsync<TState, T>(
+            string key,
+            TState state,
+            Func<TState, CancellationToken, ValueTask<T>> factory,
+            HybridCacheEntryOptions? options = null,
+            IEnumerable<string>? tags = null,
+            CancellationToken cancellationToken = default)
+            => factory(state, cancellationToken);
+
+        public override ValueTask SetAsync<T>(string key, T value, HybridCacheEntryOptions? options = null, IEnumerable<string>? tags = null, CancellationToken cancellationToken = default)
+        {
+            Recorded[key] = options!;
+            return ValueTask.CompletedTask;
+        }
+
+        public override ValueTask RemoveAsync(string key, CancellationToken cancellationToken = default) => ValueTask.CompletedTask;
+
+        public override ValueTask RemoveByTagAsync(string tag, CancellationToken cancellationToken = default) => ValueTask.CompletedTask;
     }
 }
