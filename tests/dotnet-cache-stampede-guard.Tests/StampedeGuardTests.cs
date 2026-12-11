@@ -367,6 +367,20 @@ public class StampedeGuardTests
     }
 
     [Fact]
+    public async Task OutOfRangeEnvelope_IsRecomputed()
+    {
+        using var f = new GuardFixture();
+        await f.Store.SetAsync(
+            "k",
+            System.Text.Encoding.UTF8.GetBytes("{\"v\":\"x\",\"c\":-1,\"d\":0,\"s\":10,\"h\":10}"),
+            TimeSpan.FromMinutes(1),
+            CancellationToken.None);
+
+        Assert.Equal("v", await f.Guard.GetOrComputeAsync(f.Store, "k", f.Counting("v")));
+        Assert.Equal(1, f.Calls);
+    }
+
+    [Fact]
     public async Task KeyPrefix_IsAppliedToStoreKeys()
     {
         var store = new InMemoryEnvelopeStore();

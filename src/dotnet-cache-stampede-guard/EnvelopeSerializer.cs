@@ -58,6 +58,11 @@ public sealed class EnvelopeSerializer
             return null;
         }
 
+        if (dto.C < DateTimeOffset.MinValue.UtcTicks || dto.C > DateTimeOffset.MaxValue.UtcTicks || dto.D < 0)
+        {
+            return null;
+        }
+
         return new CacheEnvelope<T>(
             dto.V,
             new DateTimeOffset(dto.C, TimeSpan.Zero),
